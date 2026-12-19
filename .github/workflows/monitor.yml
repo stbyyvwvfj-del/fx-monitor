@@ -1,0 +1,33 @@
+name: FX Monitor
+
+on:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check API connection
+        env:
+          API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
+        run: |
+          python - <<'PY'
+          import os
+          import json
+          import urllib.request
+          import urllib.parse
+
+          params = urllib.parse.urlencode({
+              "symbol": "EUR/USD",
+              "interval": "15min",
+              "outputsize": 5,
+              "apikey": os.environ["API_KEY"]
+          })
+          url = "https://api.twelvedata.com/time_series?" + params
+          with urllib.request.urlopen(url, timeout=30) as r:
+              data = json.load(r)
+          if not data.get("values"):
+              raise SystemExit("API connection failed")
+          print("API connection successful")
+          print(json.dumps(data["values"], indent=2))
+          PY
