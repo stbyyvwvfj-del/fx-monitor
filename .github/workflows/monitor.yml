@@ -1,18 +1,191 @@
 name: FX Monitor
 
 on:
+  schedule:
+    - cron: '3,13,23,33,43,53 * * * *'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: fx-monitor
+  cancel-in-progress: false
+
 jobs:
-  check:
+  monitor:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+
     steps:
-      - name: Test notification
+      - name: Restore notification history
+        uses: actions/cache/restore@v4
+        with:
+          path: .fx-state
+          key: fx-state-${{ github.run_id }}
+          restore-keys: |
+            fx-state-
+
+      - name: Monitor EURUSD
         env:
+          API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
         run: |
-          curl --fail --silent --show-error \
-            -H "Title: FX Monitor TEST" \
-            -H "Priority: high" \
-            -d "FX監視アプリのテスト通知です。" \
-            "https://ntfy.sh/${NTFY_TOPIC}"
+          python - <<'PY'
+          import os
+          import json
+          import urllib.request
+          import urllib.parse
+          from pathlib import Path
+          from datetime import datetime, timezone, timedelta
+          from zoneinfo import ZoneInfo
+
+          LOWER = 1.0695
+          UPPER = 1.0710
+          INVALID = 1.0745
+
+          now = datetime.now(timezone.utc)
+          ny = now.astimezone(ZoneInfo("America/New_York"))
+          day = ny.weekday()
+
+          if day == 5 or (day == 6 and ny.hour < 17) or (day == 4 and ny.hour >= 17):
+              print("Market closed")
+              raise SystemExit(0)
+
+          def get_data(interval, minutes):
+              params = urllib.parse.urlencode({
+                  "symbol": "EUR/USD",
+                  "interval": interval,
+                  "outputsize": 60,
+                  "timezone": "UTC",
+                  "apikey": os.environ["API_KEY"]
+              })
+
+              url = "https://api.twelvedata.com/time_series?" + params
+
+              with urllib.request.urlopen(url, timeout=30) as response:
+                  data = json.load(response)
+
+              if not data.get("values"):
+                  raise RuntimeError("Market data unavailable: " + interval)
+
+              candles = []
+
+              for v in data["values"]:
+                  start = datetime.fromisoformat(v["datetime"]).replace(tzinfo=timezone.utc)
+                  end = start + timedelta(minutes=minutes)
+
+                  if end <= now:
+                      candles.append({
+                          "time": start,
+                          "end": end,
+                          "open": float(v["open"]),
+                          "high": float(v["high"]),
+                          "low": float(v["low"]),
+                          "close": float(v["close"])
+                      })
+
+              candles.sort(key=lambda x: x["time"])
+
+              if len(candles) < 20:
+                  raise RuntimeError("Insufficient data")
+
+              if now - candles[-1]["end"] > timedelta(minutes=minutes + 10):
+                  raise RuntimeError("Stale market data")
+
+              return candles
+
+          def downtrend(candles):
+              closes = [c["close"] for c in candles]
+              ma5 = sum(closes[-5:]) / 5
+              ma20 = sum(closes[-20:]) / 20
+              old_ma20 = sum(closes[-21:-1]) / 20
+              return ma5 < ma20 and ma20 < old_ma20 and closes[-1] < ma20
+
+          m15 = get_data("15min", 15)
+          h1 = get_data("1h", 60)
+          h4 = get_data("4h", 240)
+
+          last = m15[-1]
+          prev = m15[-2]
+          price = last["close"]
+
+          if any(c["high"] >= INVALID for c in m15[-4:]):
+              print("Invalidation level reached")
+              raise SystemExit(0)
+
+          trend4 = downtrend(h4)
+          trend1 = downtrend(h1)
+
+          reached = any(
+              c["high"] >= LOWER and c["low"] <= UPPER
+              for c in m15[-4:]
+          )
+
+          reversal = (
+              last["close"] < last["open"]
+              and last["close"] < prev["low"]
+          )
+
+          below_upper = price <= UPPER
+
+          conditions = [
+              trend4,
+              trend1,
+              reached,
+              reversal,
+              below_upper
+          ]
+
+          print("Confirmed close:", price)
+          print("Conditions:", conditions)
+
+          if not all(conditions):
+              print("Waiting")
+              raise SystemExit(0)
+
+          state = Path(".fx-state")
+          state.mkdir(exist_ok=True)
+          history = state / "last-alert.txt"
+          candle_id = last["time"].isoformat()
+
+          if history.exists() and history.read_text() == candle_id:
+              print("Duplicate notification skipped")
+              raise SystemExit(0)
+
+          jst = last["end"].astimezone(ZoneInfo("Asia/Tokyo"))
+
+          message = (
+              "EUR/USD 戻り売り候補\n"
+              f"参考価格: {price:.5f}\n"
+              f"確定時刻: {jst:%m/%d %H:%M} JST\n"
+              "4時間足: 下落基調\n"
+              "1時間足: 下落基調\n"
+              "戻り売り価格帯: 到達\n"
+              "15分足: 陰線・前足安値割れ\n"
+              "チャートを確認してください。"
+          )
+
+          request = urllib.request.Request(
+              "https://ntfy.sh/" + os.environ["NTFY_TOPIC"],
+              data=message.encode("utf-8"),
+              headers={
+                  "Title": "EUR/USD Alert",
+                  "Priority": "high"
+              },
+              method="POST"
+          )
+
+          with urllib.request.urlopen(request, timeout=30) as response:
+              print("Notification sent:", response.status)
+
+          history.write_text(candle_id)
+          PY
+
+      - name: Save notification history
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: .fx-state
+          key: fx-state-${{ github.run_id }}
+        continue-on-error: true
