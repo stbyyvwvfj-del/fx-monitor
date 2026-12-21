@@ -19,7 +19,7 @@ jobs:
 
     steps:
       - name: Restore notification history
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: .fx-state
           key: fx-state-${{ github.run_id }}
@@ -183,8 +183,8 @@ jobs:
           PY
 
       - name: Save notification history
-        if: success()
-        uses: actions/cache/save@v4
+        if: success() && hashFiles('.fx-state/last-alert.txt') != ''
+        uses: actions/cache/save@v5
         with:
           path: .fx-state
           key: fx-state-${{ github.run_id }}
